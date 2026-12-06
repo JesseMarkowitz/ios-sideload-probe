@@ -1,0 +1,8 @@
+*.xcodeproj/
+Generated/
+build/
+dist/
+ipa/
+logs/
+screenshots/
+.DS_Store

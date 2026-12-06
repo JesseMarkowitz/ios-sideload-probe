@@ -1,0 +1,92 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tools
+        run: |
+          xcodebuild -version
+          brew install xcodegen
+          xcodegen --version
+
+      - name: Generate the Xcode project
+        run: xcodegen generate
+
+      - name: Build the unsigned iPhone app
+        run: |
+          mkdir -p logs
+          xcodebuild -project SideloadProbe.xcodeproj -scheme SideloadProbe \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build/device \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} \
+            build 2>&1 | tee logs/device-build.log
+
+      - name: Package the IPA
+        run: |
+          app=build/device/Build/Products/Release-iphoneos/SideloadProbe.app
+          test -d "$app"
+          mkdir -p ipa/Payload dist
+          cp -R "$app" ipa/Payload/
+          (cd ipa && zip -qr "../dist/SideloadProbe-${{ github.run_number }}.ipa" Payload)
+          ls -l dist
+
+      - name: Build for the simulator
+        run: |
+          xcodebuild -project SideloadProbe.xcodeproj -scheme SideloadProbe \
+            -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build/sim \
+            CODE_SIGNING_ALLOWED=NO \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} \
+            build 2>&1 | tee logs/simulator-build.log
+
+      - name: Launch in the simulator and take a screenshot
+        run: |
+          mkdir -p screenshots
+          udid=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          print(next(d["udid"] for runtime, ds in devices.items() if "iOS" in runtime
+                     for d in ds if d["name"].startswith("iPhone")))')
+          echo "Simulator: $udid"
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid" -b
+          xcrun simctl install "$udid" build/sim/Build/Products/Debug-iphonesimulator/SideloadProbe.app
+          xcrun simctl privacy "$udid" grant microphone org.sideloadprobe.app || true
+          xcrun simctl launch "$udid" org.sideloadprobe.app
+          sleep 10
+          xcrun simctl io "$udid" screenshot screenshots/launch.png
+
+      - name: Upload the IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: SideloadProbe-ipa-${{ github.run_number }}
+          path: dist/*.ipa
+          if-no-files-found: error
+
+      - name: Upload logs and screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-and-screenshots-${{ github.run_number }}
+          path: |
+            logs/
+            screenshots/
+          if-no-files-found: ignore
